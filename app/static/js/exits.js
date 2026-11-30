@@ -186,6 +186,7 @@ async function editUpstream(id) {
         <label class="field"><span>${esc(t("ex.socks_pass"))}</span><input type="password" data-field="config" id="u-iw" dir="ltr" autocomplete="new-password" value="${esc(ike.password || "")}"></label>
       </div>
       <label class="field"><span>${esc(t("ike.ca"))}</span><textarea data-field="config" id="u-ic" class="short" dir="ltr" spellcheck="false">${esc(ike.ca || "")}</textarea><span class="hint">${esc(t("ike.cert_hint"))}</span></label>
+      <label class="field"><span>${esc(t("ike.pubkey"))}</span><textarea data-field="config" id="u-ipk" class="short" dir="ltr" spellcheck="false" placeholder="-----BEGIN PUBLIC KEY-----">${esc(ike.pubkey || "")}</textarea><span class="hint">${esc(t("ike.pubkey_hint"))}</span></label>
       <label class="field"><span>MTU</span><input type="number" data-field="config" id="u-im" min="1100" max="1500" value="${esc(ike.mtu || 1280)}"></label>
       <p class="small muted">${esc(t("ike.sites_hint"))}</p>
     </div>
@@ -282,7 +283,7 @@ async function editUpstream(id) {
     const c = kind === "ikev2" ? JSON.stringify({ kind: "ikev2", host: $("#u-ih").value.trim(),
       remote_id: $("#u-ir").value.trim(), local_id: $("#u-il").value.trim(),
       user: $("#u-iu").value, password: $("#u-iw").value, ca: $("#u-ic").value.trim(),
-      mtu: +$("#u-im").value || 1280 }) : ta.value.trim();
+      pubkey: $("#u-ipk").value.trim(), mtu: +$("#u-im").value || 1280 }) : ta.value.trim();
     if (!u || c !== conf.trim()) body.config = c;
     if (kind === "socks5") body.quic = $("#u-quic").checked;
     if (routeTouched || !u) {

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import ipaddress
 import logging
 import os
@@ -29,19 +30,75 @@ INTERMEDIATES_DIR = "/usr/share/awg-router/ikev2-intermediates"
 # или сертификат выдан не на удалённый ID. Без подробного журнала эти случаи не различить.
 _UNTRUSTED_SERVER = re.compile(r"\bno trusted \S+ public key found for\b")
 _HOSTNAME = re.compile(r"^(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(?:\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*$")
+_PEM_PUBKEY = re.compile(r"-----BEGIN PUBLIC KEY-----\s+([A-Za-z0-9+/=\s]+?)\s+-----END PUBLIC KEY-----")
 
 
 class Ikev2Error(MsgError, ValueError):
     """Ошибки реквизитов передаются интерфейсу без содержимого секретных полей."""
 
 
+def _der_tlv(data: bytes, offset: int) -> tuple[int, int, int] | None:
+    """Читает один ASN.1 DER TLV: (тег, начало_значения, конец_элемента) или None при обрыве/ошибке."""
+    if offset + 2 > len(data):
+        return None
+    tag = data[offset]
+    length_byte = data[offset + 1]
+    pos = offset + 2
+    if length_byte < 0x80:
+        length = length_byte
+    else:
+        num_octets = length_byte & 0x7F
+        if num_octets == 0 or num_octets > 4 or pos + num_octets > len(data):
+            return None
+        length = int.from_bytes(data[pos:pos + num_octets], "big")
+        pos += num_octets
+    if pos + length > len(data):
+        return None
+    return tag, pos, pos + length
+
+
+def _is_der_spki(der: bytes) -> bool:
+    """SubjectPublicKeyInfo в DER: SEQUENCE { AlgorithmIdentifier SEQUENCE, BIT STRING } без лишнего хвоста."""
+    outer = _der_tlv(der, 0)
+    if not outer or outer[0] != 0x30 or outer[2] != len(der):
+        return False
+    alg = _der_tlv(der, outer[1])
+    if not alg or alg[0] != 0x30:
+        return False
+    key_bits = _der_tlv(der, alg[2])
+    return bool(key_bits and key_bits[0] == 0x03 and key_bits[2] == outer[2])
+
+
+def _split_pem_pubkeys(text: str) -> list[str]:
+    """Разбирает один или несколько PEM-блоков PUBLIC KEY, отклоняя сертификаты и посторонний текст."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        return []
+    # Мусор вне PEM-блоков запрещён, чтобы конфиг не принимал обрезанные или подмешанные строки.
+    if _PEM_PUBKEY.sub("", normalized).strip():
+        raise Ikev2Error(Msg("ike.invalid", field="pubkey"))
+    blocks = []
+    for match in _PEM_PUBKEY.finditer(normalized):
+        b64 = "".join(match.group(1).split())
+        try:
+            der = base64.b64decode(b64, validate=True)
+        except binascii.Error:
+            raise Ikev2Error(Msg("ike.invalid", field="pubkey")) from None
+        if not _is_der_spki(der):
+            raise Ikev2Error(Msg("ike.invalid", field="pubkey"))
+        blocks.append(match.group(0))
+    if not blocks:
+        raise Ikev2Error(Msg("ike.invalid", field="pubkey"))
+    return blocks
+
+
 def normalize(fields: dict) -> dict:
     """Проверка на границе не позволяет передавать произвольный конфиг демону IPsec."""
-    result = {key: fields.get(key, "") for key in ("host", "remote_id", "local_id", "user", "password", "ca")}
+    result = {key: fields.get(key, "") for key in ("host", "remote_id", "local_id", "user", "password", "ca", "pubkey")}
     for key, value in result.items():
-        if not isinstance(value, str) or len(value) > (65536 if key == "ca" else 1024):
+        if not isinstance(value, str) or len(value) > (65536 if key in ("ca", "pubkey") else 1024):
             raise Ikev2Error(Msg("ike.invalid", field=key))
-        if key != "ca" and any(ord(c) < 32 or ord(c) == 127 for c in value):
+        if key not in ("ca", "pubkey") and any(ord(c) < 32 or ord(c) == 127 for c in value):
             raise Ikev2Error(Msg("ike.invalid", field=key))
     host = result["host"].strip()
     try:
@@ -61,6 +118,9 @@ def normalize(fields: dict) -> dict:
             ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=result["ca"])
         except (ssl.SSLError, TypeError, ValueError):
             raise Ikev2Error(Msg("ike.invalid", field="ca")) from None
+    result["pubkey"] = result["pubkey"].strip()
+    if result["pubkey"]:
+        _split_pem_pubkeys(result["pubkey"])
     mtu_value = fields.get("mtu", DEFAULT_MTU)
     try:
         mtu = int(mtu_value)
@@ -76,10 +136,12 @@ def _quoted(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def connection_config(fields: dict, name: str, server_ip: str, ca_file: str = "") -> str:
+def connection_config(fields: dict, name: str, server_ip: str, ca_file: str = "",
+                      pubkey_files: tuple[str, ...] | list[str] = ()) -> str:
     """Только выбранный XFRM-интерфейс получает политики, остальные маршруты не меняются."""
     num = XFRM_ID_BASE + int(re.search(r"\d+$", name).group())
     ca = f"            cacerts = {_quoted(ca_file)}\n" if ca_file else ""
+    pubkeys = f"            pubkeys = {', '.join(_quoted(path) for path in pubkey_files)}\n" if pubkey_files else ""
     # strongSwan декодирует 0x/0s даже внутри кавычек. Явное Base64 сохраняет
     # буквальный пароль с любым префиксом, пробелами и синтаксическими символами.
     secret = "0s" + base64.b64encode(fields["password"].encode()).decode("ascii")
@@ -98,7 +160,7 @@ def connection_config(fields: dict, name: str, server_ip: str, ca_file: str = ""
         remote {{
             auth = pubkey
             id = {_quoted(fields['remote_id'])}
-{ca}        }}
+{ca}{pubkeys}        }}
         children {{
             net {{
                 local_ts = dynamic
@@ -217,8 +279,17 @@ class Runtime:
         # swanctl загружает x509 без флага CA: такие сертификаты только достраивают цепочку,
         # а доверие по-прежнему даёт лишь корень из x509ca.
         os.symlink(self.intermediates, os.path.join(self.root, "x509"))
+        pubkey_files = []
+        if fields.get("pubkey"):
+            pubkey_dir = os.path.join(self.root, "pubkey")
+            os.makedirs(pubkey_dir, mode=0o700, exist_ok=True)
+            # strongSwan читает из одного PEM-файла только первый блок, поэтому каждый ключ — в свой файл.
+            for idx, pem in enumerate(_split_pem_pubkeys(fields["pubkey"])):
+                key_path = os.path.join(pubkey_dir, f"key{idx}.pem")
+                _private_file(key_path, pem + "\n")
+                pubkey_files.append(key_path)
         conf = os.path.join(self.root, "swanctl.conf")
-        _private_file(conf, connection_config(fields, self.name, server_ip, ca_file))
+        _private_file(conf, connection_config(fields, self.name, server_ip, ca_file, pubkey_files))
         daemon = os.path.join(self.root, "strongswan.conf")
         _private_file(daemon, daemon_config(self.socket))
         pid_file = os.path.join(self.root, "charon.pid")

@@ -33,6 +33,14 @@ def policy_chain(ruleset: str, name: str = "p_global") -> str:
     return ruleset.split(f"\tchain {name} {{", 1)[1].split("\n\t}", 1)[0]
 
 
+def sample_pubkey(seed: int = 1) -> str:
+    """Минимальный корректный SubjectPublicKeyInfo в PEM для модульных проверок без openssl."""
+    import base64
+    der = bytes([0x30, 0x0d, 0x30, 0x06, 0x06, 0x04, 0x2a, 0x03, 0x04, seed & 0xff, 0x03, 0x03, 0x00, 0x01, seed & 0xff])
+    b64 = base64.b64encode(der).decode("ascii")
+    return f"-----BEGIN PUBLIC KEY-----\n{b64}\n-----END PUBLIC KEY-----"
+
+
 class Ikev2ConfigTest(unittest.TestCase):
     """Разбор сохраняет секреты точно и отклоняет опасные или неполные параметры."""
 
@@ -44,6 +52,26 @@ class Ikev2ConfigTest(unittest.TestCase):
         self.assertEqual(pc.ikev2["password"], 'p\\a"ss #{}')
         self.assertEqual(awgconf.parse_upstream(pc.raw), pc)
         self.assertEqual(pc.address, "")
+
+    def test_pubkey_roundtrip_and_validation(self):
+        """Один или несколько PEM-ключей сервера проходят разбор, а мусор и сертификаты отклоняются."""
+        k1, k2 = sample_pubkey(1), sample_pubkey(2)
+        both = f"{k1}\r\n{k2}\n".replace("\n", "\r\n", 1)
+        pc = awgconf.parse_upstream(vpn_config(pubkey=both))
+        self.assertEqual(pc.ikev2["pubkey"], both.strip())
+        self.assertEqual(awgconf.parse_upstream(pc.raw), pc)
+
+        bad_inputs = (
+            "not a key",
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+            "-----BEGIN PUBLIC KEY-----\nnot-base64!\n-----END PUBLIC KEY-----",
+            "-----BEGIN PUBLIC KEY-----\n\n-----END PUBLIC KEY-----",
+            f"{k1}\nextra trailing text",
+            "-----BEGIN PUBLIC KEY-----\nBAECAw==\n-----END PUBLIC KEY-----",  # не ASN.1 SEQUENCE
+        )
+        for bad in bad_inputs:
+            with self.subTest(bad=bad), self.assertRaises(awgconf.ConfigError):
+                awgconf.parse_upstream(vpn_config(pubkey=bad))
 
     def test_deeply_nested_json_is_not_a_config(self):
         """JSON с огромной вложенностью даёт ошибку конфига (HTTP 400), а не сбой разбора (HTTP 500)."""
@@ -84,6 +112,23 @@ class Ikev2RuntimeTest(unittest.TestCase):
         import base64
         self.assertIn('secret = 0s' + base64.b64encode(fields["password"].encode()).decode(), conf)
         self.assertNotIn("%any", conf)
+
+    def test_pubkey_pinning_writes_separate_files_and_config(self):
+        """Закреплённые публичные ключи раскладываются по отдельным файлам и попадают в remote.pubkeys."""
+        from pathlib import Path
+        k1, k2 = sample_pubkey(1), sample_pubkey(2)
+        fields = ikev2.normalize(json.loads(vpn_config(pubkey=f"{k1}\n{k2}")))
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root) / "ike"
+            runtime = ikev2.Runtime(str(work), "awgr7", root + "/awgr7.log")
+            runtime._prepare(fields, "198.51.100.7")
+            p0, p1 = work / "pubkey/key0.pem", work / "pubkey/key1.pem"
+            self.assertEqual(p0.read_text().strip(), k1)
+            self.assertEqual(p1.read_text().strip(), k2)
+            self.assertEqual(p0.stat().st_mode & 0o777, 0o600)
+            conf = (work / "swanctl.conf").read_text()
+            self.assertIn(f'pubkeys = "{p0}", "{p1}"', conf)
+            self.assertIn('id = "vpn.example.com"', conf)
 
     def test_password_encoding_prefixes_are_literal(self):
         """Префиксы 0x и 0s в пароле не должны интерпретироваться как формат его хранения."""

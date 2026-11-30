@@ -58,7 +58,7 @@ test("Новый выход IKEv2: реквизиты в JSON-конфиге, о
   await vm.runInContext("editUpstream(null)", context);
   const html = context.captureModal.mock.calls[0].arguments[1];
   assert.match(html, /data-v="ikev2"/);
-  for (const id of ["u-ih", "u-ir", "u-il", "u-iu", "u-iw", "u-ic", "u-im"]) {
+  for (const id of ["u-ih", "u-ir", "u-il", "u-iu", "u-iw", "u-ic", "u-ipk", "u-im"]) {
     const tag = html.match(new RegExp(`<(input|textarea)[^>]*id="${id}"[^>]*>`));
     assert.ok(tag, id);
     assert.match(tag[0], /data-field="config"/, id);
@@ -77,6 +77,7 @@ test("Новый выход IKEv2: реквизиты в JSON-конфиге, о
   element("#u-ir").value = "vpn.example.com";
   element("#u-iu").value = "employee";
   element("#u-iw").value = ' p\\a"ss ';
+  element("#u-ipk").value = "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----";
   element("#u-im").value = "1300";
   element("#u-doms").value = "portal.example.com";
   await element("#u-save").onclick();
@@ -87,6 +88,7 @@ test("Новый выход IKEv2: реквизиты в JSON-конфиге, о
   assert.equal(conf.kind, "ikev2");
   assert.equal(conf.password, ' p\\a"ss ');
   assert.equal(conf.host, "vpn.example.com");
+  assert.equal(conf.pubkey, "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----");
   assert.equal(conf.mtu, 1300);
   assert.equal(body.routing.domains, "portal.example.com");
   assert.equal(body.routing.default, false);
@@ -101,11 +103,12 @@ test("Правка выхода IKEv2 показывает сохранённы�
     enabled: true, refs: [], traffic: {}, health: {}}];`, context);
   context.captureApi.mock.mockImplementation(async () => ({ config: JSON.stringify({
     kind: "ikev2", host: "vpn.example.com", remote_id: "id.example.com", local_id: "", user: "employee",
-    password: "secret", ca: "", mtu: 1280 }) }));
+    password: "secret", ca: "", pubkey: "-----BEGIN PUBLIC KEY-----\nTESTKEY\n-----END PUBLIC KEY-----", mtu: 1280 }) }));
   await vm.runInContext('editUpstream("ike")', context);
   const html = context.captureModal.mock.calls[0].arguments[1];
   assert.match(html, /id="u-ih"[^>]*value="vpn\.example\.com"/);
   assert.match(html, /id="u-ir"[^>]*value="id\.example\.com"/);
+  assert.match(html, /id="u-ipk"[^>]*>-----BEGIN PUBLIC KEY-----/);
   assert.equal(element("#u-ike").hidden, false);
   assert.deepEqual(buttons.map((b) => b.disabled), [true, true, false]);
 });
